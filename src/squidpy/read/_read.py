@@ -262,7 +262,8 @@ def nanostring(
                 if fname.endswith(file_extensions):
                     fov = str(int(pat.findall(fname)[0]))
                     try:
-                        adata.uns[Key.uns.spatial][fov]["images"][kind] = _load_image(path / subdir / fname)
+                        images = adata.uns[Key.uns.spatial][fov]["images"]
+                        images[kind] = _load_image(path / subdir / fname)
                     except KeyError:
                         logg.warning(f"FOV `{str(fov)}` does not exist in {subdir} folder, skipping it.")
                         continue
