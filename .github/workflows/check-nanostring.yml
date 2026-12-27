@@ -1,0 +1,132 @@
+name: Compare NanoString field selection, image loads and full reads
+on:
+  push:
+    branches: ['verify/nanostring-fc56837']
+permissions:
+  contents: read
+jobs:
+  read:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      MPLBACKEND: agg
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: fc568371d0fa7b8f9f346c954abb8545fd6808ef
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
+        with:
+          enable-cache: false
+          python-version: '3.13'
+          activate-environment: true
+      - name: Check candidate and install repository test dependencies
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = fc568371d0fa7b8f9f346c954abb8545fd6808ef
+          test "$(git rev-parse HEAD^)" = 9a25c6687c19be800b69658afa3a03de4423b234
+          git diff --check HEAD^ HEAD
+          git diff --stat HEAD^ HEAD
+          uv pip install --group test -e . ruff==0.17.6
+      - name: Check lint and formatting
+        id: lint
+        continue-on-error: true
+        run: |
+          f="src/squidpy/read/_read.py tests/read/test_nanostring.py"
+          ruff check $f
+          ruff format --check --diff $f
+      - name: Check regression fails on parent and passes on candidate
+        id: tests
+        continue-on-error: true
+        run: |
+          git show HEAD^:src/squidpy/read/_read.py > src/squidpy/read/_read.py
+          status=0
+          python -m pytest -q tests/read/test_nanostring.py --tb=short > parent.log 2>&1 || status=$?
+          git restore src/squidpy/read/_read.py
+          tail -36 parent.log
+          test "$status" = 1
+          grep -F 'UnidentifiedImageError' parent.log
+          grep -F '2 failed' parent.log
+          python -m pytest -q tests/read --tb=short
+      - name: Check outputs, warnings, retained FOVs and timing on fixture copies
+        run: |
+          git diff --exit-code -- src/squidpy/read/_read.py tests/read
+          python -u - <<'PY'
+          from pathlib import Path
+          import statistics, time, gc, shutil, subprocess, platform, types
+          from importlib.metadata import version
+          from tempfile import TemporaryDirectory
+          from unittest.mock import patch
+          from PIL import Image,UnidentifiedImageError
+          import numpy as np
+          import pandas as pd
+          from squidpy.read import _read as new
+          from anndata.tests.helpers import assert_adata_equal
+          p="src/squidpy/read/_read.py"
+          assert Path(new.__file__).resolve()==Path(p).resolve()
+          old=types.ModuleType("squidpy.read.old")
+          exec(compile(subprocess.check_output(['git','show','HEAD^:'+p]),"old.py",'exec'),old.__dict__)
+          print('ENV',platform.python_version(),pd.__version__,np.__version__,version("anndata"),version("pillow"))
+          print("CPU",next(l for l in Path("/proc/cpuinfo").read_text().splitlines() if "model name" in l))
+          fixtures={"CellComposite":Path("tests/_data/test_img.jpg"),"CellLabels":Path("tests/_data/spatial/tissue_lowres_image.png")}
+          for folder,f in fixtures.items():
+              with Image.open(f) as img:print("INPUT",folder,f,img.size,img.mode)
+          opts=dict(counts_file="counts.csv",meta_file="meta.csv",fov_file="fov.csv")
+          def populate(root,n,overlap):
+              (root/"counts.csv").write_text("cell_ID,fov,GeneA,GeneB\n"+''.join(f"1,{i},{i},0\n" for i in range(n,0,-1)))
+              (root/"meta.csv").write_text("cell_ID,fov,CenterX_local_px,CenterY_local_px,CenterX_global_px,CenterY_global_px\n"+''.join(f"1,{i},1,2,3,4\n" for i in range(1,n+1)))
+              (root/"fov.csv").write_text('fov,x_global_px,y_global_px\n'+''.join(f'{i},0,1\n' for i in range(1,n+1)))
+              for folder,f in fixtures.items():
+                  dest=root/folder
+                  dest.mkdir()
+                  for i in range(1,9):
+                      num=i if i<=overlap else n+i
+                      shutil.copyfile(f,dest/f"slide_F{num:03d}{f.suffix}")
+                  (dest/"notes.txt").write_text("ignore")
+          for n,overlap in [(8,8),(8,6),(8,2),(8,0)]:
+              with TemporaryDirectory() as temp:
+                  root=Path(temp)
+                  populate(root,n,overlap)
+                  data=[]
+                  logs=[]
+                  for mod in [old,new]:
+                      with patch.object(mod,"_load_image",wraps=mod._load_image) as load,patch.object(mod.logg,"warning") as warn:
+                          a=mod.nanostring(root,**opts)
+                          data.append(a)
+                          logs.append(warn.call_args_list)
+                          print('CHECK',overlap,mod.__name__,load.call_count,warn.call_count)
+                          assert load.call_count==(16 if mod is old else 2*overlap)
+                          assert warn.call_count==16-2*overlap
+                  assert logs[0]==logs[1]
+                  assert_adata_equal(*data)
+                  assert sum(len(v['images']) for v in data[1].uns['spatial'].values())==2*overlap
+                  del a,data
+                  times=[[],[]]
+                  for r,order in enumerate([(0,1),(1,0)]*5):
+                      for i in order:
+                          fn=[old,new][i].nanostring
+                          gc.collect()
+                          start=time.perf_counter_ns()
+                          a=fn(root,**opts)
+                          elapsed=(time.perf_counter_ns()-start)/1e6
+                          if r>=2:times[i].append(elapsed)
+                          del a
+                  a,b=map(statistics.median,times)
+                  print('RESULT',overlap,'of 8 FOVs present',len(times[0]),a,b,'ratio',a/b,'wins',sum(x>y for x,y in zip(*times)))
+                  if overlap==8:
+                      (root/'CellComposite/slide_F001.jpg').write_bytes(b'')
+                      for mod in (old,new):
+                          try:mod.nanostring(root,**opts)
+                          except UnidentifiedImageError:pass
+                          else:raise AssertionError('failed to flag corrupt image for a known FOV')
+                      print("CONTROL retained corrupt file still raises")
+          PY
+      - name: Require checks
+        if: always()
+        run: |
+          test "${{ steps.lint.outcome }}" = success
+          test "${{ steps.tests.outcome }}" = success
