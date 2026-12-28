@@ -1,0 +1,163 @@
+name: Compare NanoString readers with duplicate controls and all call orders
+on:
+  push:
+    branches: ['verify/lung12-balanced-fc56837']
+permissions:
+  contents: read
+jobs:
+  read:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      MPLBACKEND: agg
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: fc568371d0fa7b8f9f346c954abb8545fd6808ef
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
+        with:
+          enable-cache: false
+          python-version: '3.13'
+          activate-environment: true
+      - name: Check candidate and install repository test dependencies
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = fc568371d0fa7b8f9f346c954abb8545fd6808ef
+          test "$(git rev-parse HEAD^)" = 9a25c6687c19be800b69658afa3a03de4423b234
+          git diff --check HEAD^ HEAD
+          git diff --stat HEAD^ HEAD
+          uv pip install --group test -e . ruff==0.17.6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: giotto-suite/GiottoData
+          ref: 31e68640952049a4beb747a108201a2c607141a2
+          path: giotto
+          sparse-checkout: inst/Mini_datasets/CosMx/Raw
+          persist-credentials: false
+      - name: Measure the public reader on original GiottoData Lung12 crops
+        run: |
+          test "$(git -C giotto rev-parse HEAD)" = 31e68640952049a4beb747a108201a2c607141a2
+          cat > balanced_lung12.py <<'PY'
+          from pathlib import Path
+          import statistics, time, gc, shutil, subprocess, platform, types
+          from importlib.metadata import version
+          from unittest.mock import patch
+          from PIL import Image,UnidentifiedImageError
+          import numpy as np
+          import pandas as pd
+          from squidpy.read import _read as new
+          from anndata.tests.helpers import assert_adata_equal
+          p="src/squidpy/read/_read.py"
+          assert Path(new.__file__).resolve()==Path(p).resolve()
+          old=types.ModuleType("squidpy.read.old")
+          exec(compile(subprocess.check_output(['git','show','HEAD^:'+p]),"old.py",'exec'),old.__dict__)
+          print('ENV',platform.python_version(),pd.__version__,np.__version__,version("anndata"),version("pillow"))
+          print("CPU",next(l for l in Path("/proc/cpuinfo").read_text().splitlines() if "model name" in l))
+          data=Path('giotto/inst/Mini_datasets/CosMx/Raw')
+          tx=pd.read_csv(data/'Lung12_tx_file.csv')
+          print('INPUT raw rows',len(tx),'size',tx.groupby('fov').size().to_dict())
+          assert set(tx.fov)=={2,3}
+          tx=tx.loc[tx.cell_ID>0].copy()
+          keys=['fov','cell_ID']
+          counts=tx.groupby(keys+['target']).size().unstack(fill_value=0)
+          cols=['x_local_px','y_local_px','x_global_px','y_global_px']
+          # The small fixture contains transcript locations, not cell centroids.
+          # Use per-cell means solely as numeric reader inputs, with local coordinates relative to the crop.
+          tx.loc[tx.fov==2,'x_local_px']-=4800
+          tx['y_local_px']-=3000
+          meta=tx.groupby(keys)[cols].mean()
+          meta.columns=['CenterX_local_px','CenterY_local_px','CenterX_global_px','CenterY_global_px']
+          assert counts.index.equals(meta.index) and counts.to_numpy().sum()==len(tx)
+          print('INPUT derived',counts.shape,len(tx),meta.groupby(level='fov').size().to_dict())
+          counts=counts.reset_index()
+          meta=meta.reset_index()
+          pos=pd.read_csv(data/'Lung12_fov_positions_file.csv')
+          expected={}
+          sizes={}
+          for i in (2,3):
+              for folder,ext,kind in [('CellComposite','jpg','hires'),('CellLabels','tif','segmentation')]:
+                  f=data/folder/f'{folder}_F{i:03d}.{ext}'
+                  with Image.open(f) as image:
+                      pixels=np.array(image)
+                      expected[str(i),kind]=pixels
+                      print('INPUT',f.name,f.stat().st_size,image.size,image.mode,pixels.dtype,pixels.shape)
+                      assert pixels.ndim>=2 and pixels.size>100000
+                  sizes[f]=f.stat().st_size
+          assert not np.array_equal(expected['2','hires'],expected['3','hires'])
+          assert not np.array_equal(expected['2','segmentation'],expected['3','segmentation'])
+          def pick(frame,index):
+              return frame if not index else frame[frame.fov==index]
+          cases=[('all',0,0,0),('counts2',2,0,0),('positions2',0,0,2),('meta2',0,2,0),('both2',2,2,0),('both3',3,3,0)]
+          for tag,c,m,o in cases:
+              folder=Path(tag+__import__('os').environ['TRIAL'])
+              folder.mkdir()
+              for sub in ['CellComposite','CellLabels']:(folder/sub).symlink_to((data/sub).resolve(),target_is_directory=True)
+              a,b,z=pick(counts,c),pick(meta,m),pick(pos,o)
+              a.to_csv(folder/'counts.csv',index=False)
+              b.to_csv(folder/'meta.csv',index=False)
+              z.to_csv(folder/'fovs.csv',index=False)
+              opts=dict(counts_file='counts.csv',meta_file='meta.csv',fov_file='fovs.csv')
+              mods=[old,new]
+              def call(i):
+                  return mods[i].nanostring(folder,**opts)
+              values=[]
+              opens=[]
+              warnings=[]
+              for j,mod in enumerate(mods):
+                  with patch.object(Image,'open',wraps=Image.open) as op,patch.object(mod.logg,'warning') as warn:
+                      values.append(call(j))
+                      opens.append([Path(k.args[0]).resolve()for k in op.call_args_list])
+                      warnings.append(warn.call_args_list)
+              ref=values[0]
+              assert_adata_equal(*values)
+              assert warnings[0]==warnings[1]
+              assert set(opens[0])=={f.resolve() for f in sizes} and len(opens[0])==4
+              assert opens[1]==[f for f in opens[0] if m==0 or f'_F{m:03d}.' in f.name]
+              assert set(ref.uns['spatial'])==set(b.fov.astype(str))
+              for key,slot in ref.uns['spatial'].items():
+                  assert set(slot['images'])=={'hires','segmentation'}
+                  for kind,arr in slot['images'].items():
+                      np.testing.assert_array_equal(arr,expected[key,kind],strict=True)
+              print('CHECK',tag,'shape',ref.shape,'opened',list(map(len,opens)),'warnings',list(map(len,warnings)),'source file sizes', [sum(f.stat().st_size for f in ff) for ff in opens])
+              import itertools, random, os
+              seed=int(os.environ['TRIAL'])
+              implementations=[]
+              for j,rev in enumerate(['HEAD^','HEAD','HEAD^','HEAD']):
+                  text=subprocess.check_output(['git','show',rev+':'+p])
+                  mod=types.ModuleType('squidpy.read.replay'+str(j))
+                  exec(compile(text,'reader.py','exec'),mod.__dict__)
+                  implementations.append(mod)
+                  assert mod.nanostring.__code__.co_code==mods[j%2].nanostring.__code__.co_code
+              assert implementations[0].nanostring.__code__.co_code!=implementations[1].nanostring.__code__.co_code
+              mods=implementations
+              orders=list(itertools.permutations(range(4)))
+              random.Random(tag+str(seed)).shuffle(orders)
+              timings=[[],[],[],[]]
+              for r,order in enumerate(orders[:4]+orders):
+                  outputs=[]
+                  for j in order:
+                      start=time.perf_counter_ns()
+                      val=call(j)
+                      elapsed=(time.perf_counter_ns()-start)/1e6
+                      if r>=4:timings[j].append(elapsed)
+                      outputs.append(val)
+                  for output in outputs:
+                      assert_adata_equal(ref,output)
+                  del output,outputs,val
+              med=statistics.median
+              oa,na,ob,nb=map(med,timings)
+              before=med(timings[0]+timings[2])
+              after=med(timings[1]+timings[3])
+              print('SAMPLES',seed,tag,[[round(x,3)for x in xs] for xs in timings])
+              print('RESULT',seed,tag,'old new old new medians',[round(t,3)for t in [oa,na,ob,nb]],'pooled median ms',round(before,3),round(after,3),'saved %',round(100*(1-after/before),2),'old/old delta %',round(100*(ob/oa-1),2),'new/new delta %',round(100*(nb/na-1),2))
+          print('CONTROL all four copies separately compiled; 24 permutations per case, 4 warmups, every AnnData checked')
+          PY
+          for trial in 1 2; do
+            TRIAL=$trial python -u balanced_lung12.py
+          done
+          git -C giotto diff --exit-code
